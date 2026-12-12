@@ -43,6 +43,23 @@ parses instead of a string that still has quotes in it.
 ./deploy.sh env edit HOST APP                           # $EDITOR, then upload
 ```
 
+## Purge
+
+`purge` removes one app from the host: its units (the main one and every
+`PROCS` extra), every release dir and `CURRENT`, `shared/<app>` (env and
+deploy.conf), and the bare repo. The git remote is gone after it, so run `init`
+again to redeploy. Secrets in `env` are in no git repo, so the command asks
+before it deletes anything; `--yes` skips the question, and is required when
+stdin is not a terminal (a script or CI job).
+
+```sh
+./deploy.sh purge eli@sg1 myapp
+./deploy.sh purge --yes myapp      # TINYDEPLOY_HOST
+```
+
+Other apps, and the shared hook itself, are untouched. An app that is not on
+the host fails (exit 1) and removes nothing.
+
 ## Server prerequisites (per host)
 
 - `systemd --user` with `loginctl enable-linger <user>`.

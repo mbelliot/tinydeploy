@@ -3,6 +3,7 @@
 # deploy.sh - one script for an app's deploy target and its environment file.
 #
 #   ./deploy.sh init [HOST] APP
+#   ./deploy.sh purge [--yes] [HOST] APP
 #   ./deploy.sh env set [HOST] APP KEY=VALUE [KEY=VALUE ...]
 #   ./deploy.sh env set [HOST] APP KEY [KEY ...]      (prompts, hidden)
 #   ./deploy.sh env get [HOST] APP KEY
@@ -28,6 +29,11 @@
 # survive. After a change the app's unit is restarted when it exists;
 # --no-restart opts out, and a no-op write restarts nothing.
 #
+# purge removes an app from a host: its units (main and PROCS extras), every
+# release dir, CURRENT, the shared dir with env and deploy.conf, and the bare
+# repo. That last part is the push target, and env holds secrets that are in no
+# git repo, so the command asks first and needs --yes when stdin is no tty.
+#
 # conf manages ~/deploy/shared/APP/deploy.conf, the hook's command overrides.
 # Those are shell commands rather than secrets, so values are stored verbatim
 # (single-quoted) and only the keys the hook reads are accepted. Writes are
@@ -39,6 +45,7 @@ set -eu
 usage() {
     cat >&2 <<'EOF'
 usage: deploy.sh init [HOST] APP
+       deploy.sh purge [--yes] [HOST] APP
        deploy.sh env set [--no-restart] [HOST] APP KEY=VALUE [KEY=VALUE ...]
        deploy.sh env set [--no-restart] [HOST] APP KEY [KEY ...]     (hidden prompt)
        deploy.sh env get [HOST] APP KEY
@@ -56,6 +63,8 @@ usage: deploy.sh init [HOST] APP
 
 HOST may be omitted when TINYDEPLOY_HOST is set; an explicit HOST wins. For
 env/conf set and rm, an explicit HOST must be user@host to be told from APP.
+purge deletes the app's repo, releases, env and units; --yes skips the
+question it asks when stdin is a terminal.
 EOF
     exit "${1:-2}"
 }
@@ -243,6 +252,54 @@ trap "rm -f \"$T\"" 0
 cat > "$T"
 chmod 600 "$T"
 mv "$T" "$D/@FILE@"
+EOS
+)
+
+PURGE_SCRIPT=$(cat <<'EOS'
+set -e
+ROOT="$HOME/deploy"
+SVC="@APP@"
+UNITS="$HOME/.config/systemd/user"
+MARK="# proc-of: $SVC"
+found=0
+units=0
+for f in "$UNITS/$SVC.service" "$UNITS/$SVC"-*.service; do
+    if [ ! -f "$f" ]; then continue; fi
+    if [ "$f" != "$UNITS/$SVC.service" ] && ! grep -qxF "$MARK" "$f"; then
+        continue
+    fi
+    found=1
+    units=1
+    u=$(basename "$f" .service)
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user disable --now "$u.service" || true
+    fi
+    rm -f "$f"
+    echo "Removed $u.service."
+done
+if [ "$units" = 1 ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload || true
+fi
+for d in "$ROOT/live/$SVC"!*; do
+    if [ ! -e "$d" ] && [ ! -L "$d" ]; then continue; fi
+    found=1
+    rm -rf "$d"
+    echo "Removed release $(basename "$d")."
+done
+if [ -d "$ROOT/shared/$SVC" ]; then
+    found=1
+    rm -rf "$ROOT/shared/$SVC"
+    echo "Removed shared/$SVC (env, deploy.conf)."
+fi
+if [ -d "$ROOT/repos/$SVC" ]; then
+    found=1
+    rm -rf "$ROOT/repos/$SVC"
+    echo "Removed repos/$SVC (the push target)."
+fi
+if [ "$found" = 0 ]; then
+    echo "deploy: $SVC is not deployed on this host; nothing to purge." >&2
+    exit 3
+fi
 EOS
 )
 
@@ -449,6 +506,43 @@ Initialized $APP on $HOST. Next:
                 (or: $0 env import $HOST $APP FILE)
   2. push:      git remote add deploy $HOST:deploy/repos/$APP && git push deploy master
 EOF
+}
+
+# purge deletes what git cannot give back: the env file's secrets and the
+# repo's own history. So it asks first, unless --yes says the caller meant it.
+confirm_purge() {
+    if [ "$ASSUME_YES" = 1 ]; then return 0; fi
+    if [ ! -t 0 ]; then
+        bad "purge deletes $APP on $HOST; pass --yes to confirm (stdin is not a terminal)"
+    fi
+    printf 'Purge %s on %s? This deletes its repo, releases, env and units. [y/N] ' \
+        "$APP" "$HOST" >&2
+    ans=""
+    IFS= read -r ans || ans=""
+    case $ans in
+        y | Y | yes | YES) return 0 ;;
+    esac
+    die "aborted; nothing removed"
+}
+
+cmd_purge() {
+    ASSUME_YES=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -y | --yes) ASSUME_YES=1; shift ;;
+            -*) usage 2 ;;
+            *) break ;;
+        esac
+    done
+    case $# in
+        1) set_host ""; APP=$1 ;;
+        2) set_host "$1"; APP=$2 ;;
+        *) usage 2 ;;
+    esac
+    check_app "$APP"
+    confirm_purge
+    if ! run_remote "$PURGE_SCRIPT" < /dev/null; then exit 1; fi
+    echo "Purged $APP on $HOST. Its git remote is gone; deploy.sh init makes it again."
 }
 
 cmd_env_set() {
@@ -840,6 +934,10 @@ case "$cmd" in
     init)
         shift
         cmd_init "$@"
+        ;;
+    purge)
+        shift
+        cmd_purge "$@"
         ;;
     env)
         shift

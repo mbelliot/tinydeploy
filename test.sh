@@ -704,5 +704,57 @@ TINYDEPLOY_HOST=eli@sg9 "$DEPLOY" init 'bad name' >/dev/null 2>&1; rc=$?
 eq "env host: bad APP still rejected" "$rc" 2
 
 echo
+echo "=== 10. deploy.sh purge ==="
+# newapp was made by init, so its repo, releases and shared dir sit under the
+# fake HOME's ~/deploy. Give it a PROCS unit first, plus a decoy unit that
+# belongs to no app of ours, to prove the marker filter.
+# section 8 left deploy.conf broken on purpose; start it clean again
+printf 'PROCS="worker"\nEXEC_worker="{live_curr}/.venv/bin/python worker.py"\n' \
+    > "$ISB/shared/newapp/deploy.conf"
+git -C "$SB/src/newapp" commit -q --allow-empty -m procs
+git -C "$SB/src/newapp" push -q "$IREPO" master
+WORKER_UNIT="$SB/home/.config/systemd/user/newapp-worker.service"
+DECOY_UNIT="$SB/home/.config/systemd/user/newapp-other.service"
+is_file "purge: main unit is there" "$UNIT_I"
+is_file "purge: PROCS unit is there" "$WORKER_UNIT"
+printf '# proc-of: somewhereelse\n[Service]\nExecStart=/bin/true\n' > "$DECOY_UNIT"
+WEBAPP_UNIT="$SB/home/.config/systemd/user/webapp.service"
+
+# no --yes and no terminal: refuse, and touch nothing
+out=$("$DEPLOY" purge eli@sg1 newapp </dev/null 2>&1); rc=$?
+eq "purge without --yes on no tty exits 2" "$rc" 2
+case "$out" in *--yes*) ok "purge refusal names --yes" ;; *) bad "purge refusal names --yes"; echo "$out" | sed 's/^/    | /' ;; esac
+is_file "refused purge leaves the unit" "$UNIT_I"
+is_dir "refused purge leaves the repo" "$ISB/repos/newapp"
+
+out=$("$DEPLOY" purge --yes eli@sg1 newapp 2>&1); rc=$?
+eq "purge exits 0" "$rc" 0
+case "$out" in *"Purged newapp on eli@sg1."*) ok "purge reports success" ;; *) bad "purge reports success"; echo "$out" | sed 's/^/    | /' ;; esac
+is_absent "purge removed the main unit" "$UNIT_I"
+is_absent "purge removed the PROCS unit" "$WORKER_UNIT"
+is_file "purge left the decoy unit" "$DECOY_UNIT"
+is_absent "purge removed the bare repo" "$ISB/repos/newapp"
+is_absent "purge removed the shared dir" "$ISB/shared/newapp"
+is_absent "purge removed CURRENT" "$ISB/live/newapp!CURRENT"
+if ls -d "$ISB"/live/newapp!* >/dev/null 2>&1; then bad "purge removed its releases"; else ok "purge removed its releases"; fi
+has "purge stopped the main unit" "disable --now newapp.service" "$CALLS"
+has "purge stopped the PROCS unit" "disable --now newapp-worker.service" "$CALLS"
+# nobody else's
+is_file "purge left another app's unit" "$WEBAPP_UNIT"
+is_dir "purge left another app's release" "$SB/live/webapp!$HASH"
+is_dir "purge left another app's repo" "$SB/repos/webapp"
+is_file "purge left the shared hook" "$ISB/post-receive"
+
+out=$("$DEPLOY" purge --yes eli@sg1 newapp 2>&1); rc=$?
+eq "purging a gone app exits 1" "$rc" 1
+case "$out" in *"nothing to purge"*) ok "second purge says nothing to purge" ;; *) bad "second purge says nothing to purge"; echo "$out" | sed 's/^/    | /' ;; esac
+"$DEPLOY" purge --yes 'bad name' >/dev/null 2>&1; rc=$?
+eq "purge rejects an odd app name" "$rc" 2
+
+# purge is not for a host that never had the app
+out=$("$DEPLOY" purge --yes eli@sg1 neverapp 2>&1); rc=$?
+eq "purge of an unknown app exits 1" "$rc" 1
+
+echo
 if [ "$fail" = 0 ]; then echo "ALL PASS"; else echo "FAILURES PRESENT"; fi
 exit "$fail"
